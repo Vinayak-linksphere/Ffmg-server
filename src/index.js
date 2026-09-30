@@ -1,57 +1,92 @@
+require('dotenv').config();
+
 const express = require('express');
 const axios = require('axios');
-const dotenv = require('dotenv');
 const path = require('path');
 const fs = require('fs');
 const { spawn, spawnSync } = require('child_process');
-
-dotenv.config();
+const {
+  createSessionGcsState,
+  enqueueGcsSync,
+  flushGcsSync,
+  gcsPayloadForWebhook,
+  isGcsEnabled,
+} = require('./gcsSync');
 
 const app = express();
 app.use(express.json());
 
 const PORT = Number(process.env.PORT || 8080);
-const SERVER_A_INTERNAL_URL = process.env.SERVER_A_INTERNAL_URL || 'http://localhost:3000';
-const SERVER_A_API_PREFIX = process.env.SERVER_A_API_PREFIX || '/api/v1';
 const HEARTBEAT_INTERVAL_MS = Number(process.env.HEARTBEAT_INTERVAL_MS || 2000);
-const RTMP_INPUT_BASE = process.env.RTMP_INPUT_BASE || 'rtmp://localhost/live';
 const HLS_ROOT = process.env.HLS_ROOT || path.join(process.cwd(), 'hls-output');
-const STREAM_RETENTION_MS = Number(process.env.STREAM_RETENTION_MS || 30 * 60 * 1000); // 30 minutes default
+const STREAM_RETENTION_MS = Number(process.env.STREAM_RETENTION_MS || 30 * 60 * 1000);
 const ARCHIVE_ROOT = path.join(HLS_ROOT, '.archives');
 
 fs.mkdirSync(HLS_ROOT, { recursive: true });
 fs.mkdirSync(ARCHIVE_ROOT, { recursive: true });
 
-/**
- * Active stream processing sessions keyed by stream id.
- * This simulates FFmpeg lifecycle and emits heartbeats to Server A.
- */
 const sessions = new Map();
+const finalizeInflight = new Map();
 let ffmpegAvailableCache = null;
 
-function log(...args) {
-  console.log('[worker]', ...args);
+function formatError(error) {
+  if (!error) return 'Unknown error';
+  const url = error.config?.url || 'unknown url';
+  const method = (error.config?.method || 'POST').toUpperCase();
+
+  if (error.response) {
+    return `Status ${error.response.status} (${error.response.statusText || 'Error'}) on ${method} ${url}: ${JSON.stringify(error.response.data)}`;
+  }
+  if (error.request) {
+    const connInfo = error.code ? `Code: ${error.code}` : 'unknown';
+    const address = error.address || (error.request?.socket?.remoteAddress) || 'unknown';
+    const port = error.port || (error.request?.socket?.remotePort) || 'unknown';
+    return `Connection failed on ${method} ${url}. Code: ${connInfo}, TargetAddress: ${address}, TargetPort: ${port}. Message: ${error.message}`;
+  }
+  return `${error.message || String(error)} on ${method} ${url}`;
 }
 
-function logError(...args) {
-  console.error('[worker]', ...args);
+function deriveEnvironment(callbackBaseUrl) {
+  if (!callbackBaseUrl) return 'unknown';
+  const url = callbackBaseUrl.toLowerCase();
+  if (url.includes('dev') || url.includes('localhost') || url.includes('127.0.0.1') || url.includes('10.138.0.2')) {
+    return 'development';
+  }
+  return 'production';
 }
 
-function withBase(pathname) {
-  return `${SERVER_A_INTERNAL_URL.replace(/\/$/, '')}${pathname}`;
+function sessionLogPrefix(session) {
+  const env = deriveEnvironment(session.config.callbackBaseUrl);
+  return `[streamId:${session.streamId}][env:${env}][bucket:${session.config.bucket || 'none'}][rtmp:${session.config.rtmpInputBase}][out:${session.outputDir}]`;
 }
 
-function withApiPrefix(pathname) {
-  const prefix = SERVER_A_API_PREFIX.startsWith('/') ? SERVER_A_API_PREFIX : `/${SERVER_A_API_PREFIX}`;
-  return `${SERVER_A_INTERNAL_URL.replace(/\/$/, '')}${prefix}${pathname}`;
+function logSession(session, message, ...args) {
+  console.log(`${sessionLogPrefix(session)} ${message}`, ...args);
 }
 
-async function postServerA(pathname, payload) {
+function logSessionError(session, message, ...args) {
+  console.error(`${sessionLogPrefix(session)} ${message}`, ...args);
+}
+
+function withBase(pathname, callbackBaseUrl) {
   try {
-    return await axios.post(withBase(pathname), payload);
+    const url = new URL(callbackBaseUrl);
+    return `${url.origin}${pathname}`;
+  } catch {
+    return `${callbackBaseUrl}${pathname}`;
+  }
+}
+
+function withApiPrefix(pathname, callbackBaseUrl) {
+  return `${callbackBaseUrl.replace(/\/+$/, '')}${pathname}`;
+}
+
+async function postServerA(pathname, payload, callbackBaseUrl) {
+  try {
+    return await axios.post(withApiPrefix(pathname, callbackBaseUrl), payload);
   } catch (error) {
     if (error?.response?.status === 404) {
-      return axios.post(withApiPrefix(pathname), payload);
+      return axios.post(withBase(pathname, callbackBaseUrl), payload);
     }
     throw error;
   }
@@ -59,29 +94,147 @@ async function postServerA(pathname, payload) {
 
 async function sendHeartbeat(session) {
   try {
+    void enqueueGcsSync(session);
     session.segmentsWritten = countSegments(session.outputDir);
+    logSession(session, `Sending heartbeat. segments=${session.segmentsWritten}`);
     await postServerA('/internal/worker/heartbeat', {
       stream_id: session.streamId,
       segments_written: session.segmentsWritten,
       current_bitrate: session.currentBitrate,
       status: 'ok',
-    });
+    }, session.config.callbackBaseUrl);
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    console.error(`Heartbeat failed for stream ${session.streamId}: ${message}`);
+    logSessionError(session, `Heartbeat failed: ${formatError(error)}`);
   }
 }
 
-async function notifyStreamEnded(streamId, exitCode = 0) {
-  try {
-    await postServerA('/internal/worker/stream-ended', {
-      stream_id: streamId,
-      exit_code: exitCode,
-    });
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    console.error(`stream-ended webhook failed for stream ${streamId}: ${message}`);
+function liveUrlsForStream(session) {
+  const gcs = gcsPayloadForWebhook(session.streamId, session.config.bucket, session.config.cdnUrl)?.gcs;
+  const cdnBase = (session.config.cdnUrl || '').replace(/\/+$/, '');
+  const thumbName = process.env.GCS_THUMBNAIL_NAME || 'thumbnail.jpg';
+
+  if (gcs?.https_master_uri) {
+    return {
+      liveUrl: gcs.https_master_uri,
+      thumbnailUrl: gcs.https_thumbnail_uri || (cdnBase ? `${cdnBase}/${gcs.object_prefix}${thumbName}` : `${gcs.object_prefix}${thumbName}`),
+    };
   }
+  if (cdnBase) {
+    return {
+      liveUrl: `${cdnBase}/live_stream/${session.streamId}/master.m3u8`,
+      thumbnailUrl: `${cdnBase}/live_stream/${session.streamId}/${thumbName}`,
+    };
+  }
+  return {
+    liveUrl: `/live_stream/${session.streamId}/master.m3u8`,
+    thumbnailUrl: `/live_stream/${session.streamId}/${thumbName}`,
+  };
+}
+
+async function notifyStreamStarted(session) {
+  const { streamId, startedAt } = session;
+  const { liveUrl, thumbnailUrl } = liveUrlsForStream(session);
+  const payload = {
+    stream_id: Number(streamId),
+    started_at: startedAt,
+    status: 'live',
+    live_url: liveUrl,
+    thumbnail_url: thumbnailUrl,
+  };
+  try {
+    logSession(session, 'Sending stream-started notification');
+    await postServerA('/internal/worker/stream-started', payload, session.config.callbackBaseUrl);
+  } catch (error) {
+    if (error?.response?.status === 404) {
+      logSession(session, 'stream-started endpoint not found on Server A; skipping notify');
+      return;
+    }
+    logSessionError(session, `stream-started webhook failed: ${formatError(error)}`);
+  }
+}
+
+function streamEndedIncludeGcs() {
+  return process.env.STREAM_ENDED_INCLUDE_GCS !== 'false';
+}
+
+async function notifyStreamEnded(streamId, exitCode = 0, callbackBaseUrl, bucket, cdnUrl) {
+  const sid = Number(streamId);
+  const code = Number(exitCode);
+  if (!Number.isFinite(sid)) {
+    console.error(`[worker][streamId:${streamId}] notifyStreamEnded skipped: invalid stream_id`);
+    return;
+  }
+  const basePayload = {
+    stream_id: sid,
+    exit_code: Number.isFinite(code) ? code : 0,
+  };
+  const gcsPart = streamEndedIncludeGcs() ? gcsPayloadForWebhook(sid, bucket, cdnUrl) : {};
+  const fullPayload = { ...basePayload, ...gcsPart };
+  try {
+    console.log(`[worker][streamId:${sid}][env:${deriveEnvironment(callbackBaseUrl)}] notifyStreamEnded: exitCode=${exitCode}`);
+    await postServerA('/internal/worker/stream-ended', fullPayload, callbackBaseUrl);
+  } catch (error) {
+    if (error?.response?.status === 400 && streamEndedIncludeGcs() && Object.keys(gcsPart).length > 0) {
+      console.error(`[worker][streamId:${sid}] stream-ended rejected payload; retrying base fields. Details: ${formatError(error)}`);
+      try {
+        await postServerA('/internal/worker/stream-ended', basePayload, callbackBaseUrl);
+        return;
+      } catch (retryError) {
+        console.error(`[worker][streamId:${sid}] stream-ended webhook retry failed: ${formatError(retryError)}`);
+        return;
+      }
+    }
+    console.error(`[worker][streamId:${sid}] stream-ended webhook failed: ${formatError(error)}`);
+  }
+}
+
+async function finalizeTranscodeSession(streamId, session, exitCode) {
+  if (!session) return;
+  const existing = finalizeInflight.get(streamId);
+  if (existing) {
+    await existing;
+    return;
+  }
+
+  const run = (async () => {
+    try {
+      try { clearInterval(session.interval); } catch { }
+      if (session.watcher) {
+        try { session.watcher.close(); } catch { }
+      }
+      sessions.delete(streamId);
+
+      try {
+        logSession(session, 'Flushing dynamic GCS uploader files...');
+        await flushGcsSync(session);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        logSessionError(session, `GCS sync on finalize failed: ${message}`);
+      }
+
+      try {
+        if (session.outputDir && fs.existsSync(session.outputDir)) {
+          archiveDir(session.outputDir, session);
+        }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        logSessionError(session, `Archive on finalize failed: ${message}`);
+      }
+
+      await notifyStreamEnded(
+        streamId,
+        exitCode,
+        session.config.callbackBaseUrl,
+        session.config.bucket,
+        session.config.cdnUrl
+      );
+    } finally {
+      finalizeInflight.delete(streamId);
+    }
+  })();
+
+  finalizeInflight.set(streamId, run);
+  await run;
 }
 
 function outputDirForStream(streamId) {
@@ -97,16 +250,16 @@ function countSegments(outputDir) {
   }
 }
 
-function archiveDir(outputDir) {
+function archiveDir(outputDir, session) {
   try {
     const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
     const streamId = path.basename(outputDir);
     const archivePath = path.join(ARCHIVE_ROOT, `${streamId}_${timestamp}`);
     fs.renameSync(outputDir, archivePath);
-    log('Stream archived', { streamId, archivePath });
+    logSession(session, `Stream directory archived to ${archivePath}`);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    logError('Failed to archive stream', { message });
+    logSessionError(session, `Failed to archive stream directory: ${message}`);
   }
 }
 
@@ -120,12 +273,12 @@ function cleanupOldArchives() {
       const age = now - stat.mtimeMs;
       if (age > STREAM_RETENTION_MS) {
         fs.rmSync(archivePath, { recursive: true, force: true });
-        log('Old archive deleted', { file, ageMs: age });
+        console.log('[worker] Old archive deleted', { file, ageMs: age });
       }
     }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    logError('Cleanup failed', { message });
+    console.error('[worker] Cleanup failed', { message });
   }
 }
 
@@ -133,75 +286,86 @@ function removeDir(outputDir) {
   fs.rmSync(outputDir, { recursive: true, force: true });
 }
 
-function buildInputUrl(streamKey) {
-  return `${RTMP_INPUT_BASE.replace(/\/$/, '')}/${streamKey}`;
+function buildInputUrl(rtmpInputBase, streamKey) {
+  return `${rtmpInputBase.replace(/\/$/, '')}/${streamKey}`;
 }
 
 function buildFfmpegArgs(inputUrl, outputDir) {
   return [
     '-y',
-    '-i',
-    inputUrl,
-    '-preset',
-    'veryfast',
-    '-profile:v',
-    'main',
-    '-sc_threshold',
-    '0',
-    '-g',
-    '48',
-    '-keyint_min',
-    '48',
-    '-map',
-    '0:v:0',
-    '-map',
-    '0:a?',
-    '-map',
-    '0:v:0',
-    '-map',
-    '0:a?',
-    '-c:v',
-    'libx264',
-    '-c:a',
-    'aac',
-    '-ar',
-    '48000',
-    '-b:v:0',
-    '3000k',
-    '-maxrate:v:0',
-    '3210k',
-    '-bufsize:v:0',
-    '4500k',
-    '-s:v:0',
-    '1280x720',
-    '-b:a:0',
-    '128k',
-    '-b:v:1',
-    '1200k',
-    '-maxrate:v:1',
-    '1284k',
-    '-bufsize:v:1',
-    '1800k',
-    '-s:v:1',
-    '854x480',
-    '-b:a:1',
-    '96k',
-    '-f',
-    'hls',
-    '-hls_time',
-    '2',
-    '-hls_list_size',
-    '6',
-    '-hls_flags',
-    'delete_segments+independent_segments+append_list',
-    '-master_pl_name',
-    'master.m3u8',
-    '-hls_segment_filename',
-    path.join(outputDir, 'v%v_seg_%06d.ts'),
-    '-var_stream_map',
-    'v:0,a:0,name:720p v:1,a:1,name:480p',
+    '-analyzeduration', '3000000',
+    '-probesize', '3000000',
+    '-i', inputUrl,
+
+    // Video encoding options
+    '-preset', 'veryfast',
+    '-tune', 'zerolatency',
+    '-profile:v', 'main',
+    '-bf', '0',
+    '-sc_threshold', '0',
+
+    // Strict 2-second GOP aligned at 30 fps (60 frames)
+    '-g', '60',
+    '-keyint_min', '60',
+    '-force_key_frames', 'expr:gte(t,n_forced*2)',
+
+    // Video/Audio mappings
+    '-map', '0:v:0',
+    '-map', '0:a:0?',
+    '-map', '0:v:0',
+    '-map', '0:a:0?',
+
+    '-c:v', 'libx264',
+    '-c:a', 'aac',
+    '-ar', '48000',
+
+    // 720p Settings
+    '-b:v:0', '3000k',
+    '-maxrate:v:0', '3210k',
+    '-bufsize:v:0', '4500k',
+    '-s:v:0', '1280x720',
+    '-b:a:0', '128k',
+
+    // 480p Settings
+    '-b:v:1', '1200k',
+    '-maxrate:v:1', '1284k',
+    '-bufsize:v:1', '1800k',
+    '-s:v:1', '854x480',
+    '-b:a:1', '96k',
+
+    // HLS packaging options
+    '-f', 'hls',
+    '-hls_time', '2',
+    '-hls_list_size', '10', // Expanded window size to prevent buffer underflow
+    '-hls_flags', 'delete_segments+independent_segments+omit_endlist',
+    '-master_pl_name', 'master.m3u8',
+    '-hls_segment_filename', path.join(outputDir, 'v%v_seg_%06d.ts'),
+    '-var_stream_map', 'v:0,a:0,name:720p v:1,a:1,name:480p',
     path.join(outputDir, 'v%v.m3u8'),
   ];
+}
+
+function startOutputDirWatcher(session) {
+  if (!session.outputDir || !fs.existsSync(session.outputDir)) return null;
+  let debounceTimer = null;
+  try {
+    const watcher = fs.watch(session.outputDir, (_eventType, filename) => {
+      if (!filename || filename.endsWith('.tmp')) return;
+      if (filename.endsWith('.m3u8') || filename.endsWith('.ts') || filename.endsWith('.m4s')) {
+        if (debounceTimer) clearTimeout(debounceTimer);
+        debounceTimer = setTimeout(() => {
+          void enqueueGcsSync(session);
+        }, 100);
+      }
+    });
+    watcher.on('error', (err) => {
+      logSessionError(session, `Watcher error: ${err.message}`);
+    });
+    return watcher;
+  } catch (error) {
+    logSessionError(session, `Failed to attach directory watcher: ${error.message}`);
+    return null;
+  }
 }
 
 function isFfmpegAvailable() {
@@ -211,9 +375,9 @@ function isFfmpegAvailable() {
   return ffmpegAvailableCache;
 }
 
-function startFfmpegSession(streamId, streamKey, outputDir) {
-  const inputUrl = buildInputUrl(streamKey);
-  const ffmpegArgs = buildFfmpegArgs(inputUrl, outputDir);
+function startFfmpegSession(session) {
+  const inputUrl = buildInputUrl(session.config.rtmpInputBase, session.streamKey);
+  const ffmpegArgs = buildFfmpegArgs(inputUrl, session.outputDir);
   const processRef = spawn('ffmpeg', ffmpegArgs, {
     stdio: ['ignore', 'ignore', 'pipe'],
   });
@@ -221,7 +385,7 @@ function startFfmpegSession(streamId, streamKey, outputDir) {
   processRef.stderr.on('data', (chunk) => {
     const line = String(chunk || '').trim();
     if (line) {
-      console.log(`[ffmpeg:${streamId}] ${line}`);
+      console.log(`${sessionLogPrefix(session)}[ffmpeg] ${line}`);
     }
   });
 
@@ -236,42 +400,82 @@ app.get('/health', (_req, res) => {
   });
 });
 
-app.use('/hls', express.static(HLS_ROOT, { fallthrough: true }));
+app.use('/hls', (req, res, next) => {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', '*');
+  if (req.method === 'OPTIONS') return res.sendStatus(204);
+
+  if (req.path.endsWith('.m3u8')) {
+    res.setHeader('Cache-Control', 'no-cache, no-store, max-age=0, must-revalidate');
+  } else if (req.path.endsWith('.ts') || req.path.endsWith('.m4s')) {
+    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+  }
+  next();
+}, express.static(HLS_ROOT, { fallthrough: true }));
 
 app.post('/transcode/start', async (req, res) => {
-  const streamId = Number(req.body?.stream_id);
-  const streamKey = String(req.body?.stream_key || '');
+  const streamId = Number(req.body?.streamId || req.body?.stream_id);
+  const streamKey = String(req.body?.streamKey || req.body?.stream_key || '');
 
-  log('Received start request', { streamId, streamKey });
+  const rtmpInputBase = String(
+    req.body?.rtmpInputBase ||
+    req.body?.rtmp_input_base ||
+    process.env.RTMP_INPUT_BASE ||
+    'rtmp://localhost/live'
+  );
+  const callbackBaseUrl = String(
+    req.body?.callbackBaseUrl ||
+    req.body?.callback_base_url ||
+    `${process.env.SERVER_A_INTERNAL_URL || 'http://localhost:3000'}${process.env.SERVER_A_API_PREFIX || '/api/v1'}`
+  );
+  const bucket = String(
+    req.body?.bucket ||
+    req.body?.gcs_bucket ||
+    process.env.GCS_BUCKET ||
+    ''
+  ).trim();
+  const cdnUrl = String(
+    req.body?.cdnUrl ||
+    req.body?.cdn_url ||
+    process.env.CDN_URL ||
+    ''
+  ).trim();
+
+  const tempSession = {
+    streamId: streamId || 0,
+    streamKey,
+    outputDir: outputDirForStream(streamId || 0),
+    config: { streamId, streamKey, rtmpInputBase, callbackBaseUrl, bucket, cdnUrl }
+  };
+
+  logSession(tempSession, 'Received start request');
 
   if (!streamId || !streamKey) {
-    logError('Invalid start request payload', { body: req.body });
-    return res.status(400).json({ error: 'stream_id and stream_key are required' });
+    logSessionError(tempSession, 'Invalid start request payload: streamId and streamKey are required');
+    return res.status(400).json({ error: 'streamId and streamKey are required' });
   }
 
   if (!isFfmpegAvailable()) {
-    logError('FFmpeg not available, cannot start stream', { streamId });
+    logSessionError(tempSession, 'FFmpeg not available');
     return res.status(500).json({
       error: 'ffmpeg binary not found. Install ffmpeg or run Server B via docker image.',
     });
   }
 
   if (sessions.has(streamId)) {
-    log('Start request ignored; stream already running', { streamId });
+    logSession(tempSession, 'Start request ignored; stream already running');
     return res.status(200).json({ success: true, stream_id: streamId, already_running: true });
   }
 
   const outputDir = outputDirForStream(streamId);
-  log('Preparing output directory', { streamId, outputDir });
+  tempSession.outputDir = outputDir;
+
   cleanupOldArchives();
   if (fs.existsSync(outputDir)) {
     removeDir(outputDir);
   }
   fs.mkdirSync(outputDir, { recursive: true });
-  log('Output directory ready', { streamId, outputDir });
-
-  const ffmpegProcess = startFfmpegSession(streamId, streamKey, outputDir);
-  log('FFmpeg process spawned', { streamId, streamKey });
 
   const session = {
     streamId,
@@ -281,42 +485,45 @@ app.post('/transcode/start', async (req, res) => {
     segmentsWritten: 0,
     currentBitrate: 3200,
     interval: null,
-    ffmpegProcess,
+    ffmpegProcess: null,
+    watcher: null,
+    config: {
+      streamId,
+      streamKey,
+      rtmpInputBase,
+      callbackBaseUrl,
+      bucket,
+      cdnUrl
+    },
+    gcsState: createSessionGcsState(streamId, bucket, cdnUrl),
   };
+
+  const ffmpegProcess = startFfmpegSession(session);
+  session.ffmpegProcess = ffmpegProcess;
+  session.watcher = startOutputDirWatcher(session);
 
   session.interval = setInterval(() => {
     void sendHeartbeat(session);
   }, HEARTBEAT_INTERVAL_MS);
-  log('Heartbeat interval established', { streamId, intervalMs: HEARTBEAT_INTERVAL_MS });
 
   ffmpegProcess.on('exit', (code) => {
     const current = sessions.get(streamId);
     if (!current) return;
-    clearInterval(current.interval);
-    sessions.delete(streamId);
-    log('FFmpeg exited', { streamId, code });
-    archiveDir(current.outputDir);
-    void notifyStreamEnded(streamId, Number(code || 0));
+    logSession(current, `FFmpeg exited with code ${code}`);
+    void finalizeTranscodeSession(streamId, current, Number(code || 0));
   });
 
   ffmpegProcess.on('error', (error) => {
     const current = sessions.get(streamId);
     if (!current) return;
-    clearInterval(current.interval);
-    sessions.delete(streamId);
     const message = error instanceof Error ? error.message : String(error);
-    logError('FFmpeg failed during startup', { streamId, message });
-    if (current.outputDir && fs.existsSync(current.outputDir)) {
-      archiveDir(current.outputDir);
-    }
-    void notifyStreamEnded(streamId, 127);
+    logSessionError(current, `FFmpeg failed during startup: ${message}`);
+    void finalizeTranscodeSession(streamId, current, 127);
   });
 
   sessions.set(streamId, session);
-  log('Transcode session registered', { streamId, startedAt: session.startedAt });
-
-  log('Sending first heartbeat for new session', { streamId });
   await sendHeartbeat(session);
+  await notifyStreamStarted(session);
 
   return res.status(200).json({
     success: true,
@@ -326,45 +533,41 @@ app.post('/transcode/start', async (req, res) => {
 });
 
 app.post('/transcode/stop', async (req, res) => {
-  const streamId = Number(req.body?.stream_id);
-  log('Received stop request', { streamId });
+  const streamId = Number(req.body?.streamId || req.body?.stream_id);
 
   if (!streamId) {
-    logError('Invalid stop request payload', { body: req.body });
-    return res.status(400).json({ error: 'stream_id is required' });
+    return res.status(400).json({ error: 'streamId is required' });
   }
 
   const session = sessions.get(streamId);
   if (!session) {
-    log('No active session found for stream; sending stream-ended notification', { streamId });
-    await notifyStreamEnded(streamId, 0);
+    const callbackBaseUrl = String(
+      req.body?.callbackBaseUrl ||
+      req.body?.callback_base_url ||
+      `${process.env.SERVER_A_INTERNAL_URL || 'http://localhost:3000'}${process.env.SERVER_A_API_PREFIX || '/api/v1'}`
+    );
+    const bucket = String(req.body?.bucket || req.body?.gcs_bucket || process.env.GCS_BUCKET || '').trim();
+    const cdnUrl = String(req.body?.cdnUrl || req.body?.cdn_url || process.env.CDN_URL || '').trim();
+    await notifyStreamEnded(streamId, 0, callbackBaseUrl, bucket, cdnUrl);
     return res.status(200).json({ success: true, stream_id: streamId, status: 'already_stopped' });
   }
 
-  log('Stopping active session', { streamId });
-  clearInterval(session.interval);
-  log('Heartbeat interval cleared', { streamId });
+  try { clearInterval(session.interval); } catch { }
   try {
     if (!session.ffmpegProcess.killed) {
-      log('Sending SIGTERM to FFmpeg process', { streamId });
       session.ffmpegProcess.kill('SIGTERM');
       setTimeout(() => {
         if (!session.ffmpegProcess.killed) {
-          log('SIGTERM did not stop FFmpeg; sending SIGKILL', { streamId });
           session.ffmpegProcess.kill('SIGKILL');
         }
       }, 2000);
     }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    logError('Failed to stop ffmpeg process', { streamId, message });
+    logSessionError(session, `Failed to stop ffmpeg process: ${message}`);
   }
 
-  sessions.delete(streamId);
-  log('Transcode session stopped and removed', { streamId });
-  archiveDir(session.outputDir);
-  await notifyStreamEnded(streamId, 0);
-  log('Stream ended notification sent', { streamId });
+  await finalizeTranscodeSession(streamId, session, 0);
 
   return res.status(200).json({
     success: true,
